@@ -400,6 +400,7 @@ def test_update_attribute_forces_heating_only_presentation(monkeypatch):
 
     monkeypatch.setattr(CustomCluster, "_update_attribute", fake_base_update)
     thermostat = object.__new__(w600.AqaraW600Thermostat)
+    monkeypatch.setattr(thermostat, "_fcc0", lambda: None)
 
     thermostat._update_attribute(w600.ATTR_CTRL_SEQUENCE_OF_OPER, 0)
     thermostat._update_attribute(w600.ATTR_SYSTEM_MODE, w600.SYS_AUTO)

@@ -518,8 +518,172 @@ def _key_matches_attrid(key: Any, attrid: int, name: str) -> bool:
         return False
 
 
+# The valve only has room for a few reporting configurations and answers
+# INSUFFICIENT_SPACE to the rest. ZHA configures both thermostat endpoints, the
+# unused endpoint 2 first, which left no room for the measured temperature.
+# Only these attributes are configured, in this order; the others are read.
+W600_REPORTED_THERMOSTAT: Final = (
+    0x0000,
+    ATTR_OCCUPIED_HEATING_SETPOINT,
+    ATTR_SYSTEM_MODE,
+)
+W600_REPORTED_FCC0: Final = (ATTR_THERMOSTAT_ENABLED,)
+# These answer UNREPORTABLE_ATTRIBUTE. Some valves push their position on their
+# own, others never do (firmware 0x2234), so the position is read while the valve
+# is awake to report its temperature, unless it was received recently.
+W600_BY_ITSELF_FCC0: Final = (ATTR_VALVE_POSITION_RAW, ATTR_SCHEDULE_ENABLED)
+W600_VALVE_AGE: Final = 6 * 60.0
+# After about a day some valves stop reporting while still accepting commands
+# (firmware 0x2234). When no temperature arrives for this long, it is read and
+# reporting is configured again.
+W600_SILENCE: Final = 20 * 60.0
+
+
+def _only(config, wanted):
+    """Split a reporting request into the wanted attributes, in order, and the rest."""
+    ids = {getattr(a, "id", a): a for a in config}
+    kept = {ids[i]: config[ids[i]] for i in wanted if i in ids}
+    return kept, [a for a in config if a not in kept]
+
+
+def _cancelled(attributes):
+    """Return configurations that end reporting (maximum interval 0xFFFF).
+
+    The valve keeps its reporting table across rejoins and restarts, so earlier
+    configurations have to be removed before there is room for new ones.
+    """
+    return dict.fromkeys(attributes, ZigpyReportingConfig(0, 0xFFFF, 1))
+
+
+class W600SpareThermostat(CustomCluster, Thermostat):
+    """Unused thermostat on endpoint 2, which always reports 0 °C."""
+
+    async def bind(self, **kwargs):
+        """Skip binding, no reports are wanted from this endpoint."""
+        return [foundation.Status.SUCCESS]
+
+    async def configure_reporting_multiple(self, config, *args, **kwargs):
+        """Remove existing reporting configurations instead of adding any."""
+        if config:
+            await super().configure_reporting_multiple(
+                _cancelled(config), *args, **kwargs
+            )
+        return dict.fromkeys(config, foundation.Status.UNSUPPORTED_ATTRIBUTE)
+
+
 class AqaraW600Thermostat(CustomCluster, Thermostat):
     """Thermostat cluster with W600's composite off/heat/auto mode path."""
+
+    def __init__(self, *args, **kwargs):
+        """Start watching for missing reports."""
+        super().__init__(*args, **kwargs)
+        self._heard = time.monotonic()
+        self._silence = None
+        self._asking = None
+        self._valve_heard = None
+        self._valve_read = None
+        self.endpoint.device._on_remove_callbacks.append(self._stop_watching)
+        self._watch_silence()
+
+    def _watch_silence(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # Created outside of the event loop
+            return
+        self._silence = loop.call_later(W600_SILENCE / 4, self._look_for_silence)
+
+    def _stop_watching(self) -> None:
+        if self._silence is not None:
+            self._silence.cancel()
+            self._silence = None
+        for task in (self._asking, self._valve_read):
+            if task is not None:
+                task.cancel()
+
+    def _look_at_valve(self) -> None:
+        """Read the valve position if it was not received recently."""
+        now = time.monotonic()
+        if self._valve_heard is not None and now - self._valve_heard < W600_VALVE_AGE:
+            return
+        if self._valve_read is not None and not self._valve_read.done():
+            return
+        if self._asking is not None and not self._asking.done():
+            return  # Reads the position too
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        # Counted from the request, answered or not, to spare the battery
+        self._valve_heard = now
+        self._valve_read = loop.create_task(self._read_valve())
+
+    async def _read_valve(self) -> None:
+        fcc0 = self._fcc0()
+        if fcc0 is None:
+            return
+        try:
+            await fcc0.read_attributes(
+                [ATTR_VALVE_POSITION_RAW], manufacturer=AQARA_MANUFACTURER_CODE
+            )
+        except (TimeoutError, zigpy.exceptions.ZigbeeException) as exc:
+            _LOGGER.debug("Failed to read the W600 valve position: %s", exc)
+
+    def _look_for_silence(self) -> None:
+        self._watch_silence()
+        if time.monotonic() - self._heard < W600_SILENCE:
+            return
+        if self._asking is None or self._asking.done():
+            # Once per period, answered or not, to spare the battery
+            self._heard = time.monotonic()
+            self._asking = asyncio.get_running_loop().create_task(self._ask())
+
+    async def _ask(self) -> None:
+        """Read the missing values, then configure reporting again."""
+        try:
+            await self.read_attributes([0x0000, ATTR_OCCUPIED_HEATING_SETPOINT])
+            fcc0 = self._fcc0()
+            if fcc0 is not None:
+                await fcc0.read_attributes(
+                    [ATTR_VALVE_POSITION_RAW], manufacturer=AQARA_MANUFACTURER_CODE
+                )
+            for cluster, wanted in (
+                (self, W600_REPORTED_THERMOSTAT),
+                (fcc0, W600_REPORTED_FCC0),
+            ):
+                if cluster is None:
+                    continue
+                await cluster.bind()
+                config = {}
+                for attrid in wanted:
+                    vendor = (
+                        {"manufacturer_code": AQARA_MANUFACTURER_CODE}
+                        if cluster is fcc0
+                        else {}
+                    )
+                    change = (
+                        25 if attrid in (0x0000, ATTR_OCCUPIED_HEATING_SETPOINT) else 1
+                    )
+                    config[cluster.find_attribute(attrid, **vendor)] = (
+                        ZigpyReportingConfig(30, 900, change)
+                    )
+                await cluster.configure_reporting_multiple(config)
+        except (TimeoutError, zigpy.exceptions.ZigbeeException) as exc:
+            _LOGGER.debug("Failed to restore W600 reporting: %s", exc)
+
+    async def configure_reporting_multiple(self, config, *args, **kwargs):
+        """Configure only the essential attributes, most important first."""
+        kept, left = _only(config, W600_REPORTED_THERMOSTAT)
+        if left:
+            await super().configure_reporting_multiple(
+                _cancelled(left), *args, **kwargs
+            )
+        out = (
+            dict(await super().configure_reporting_multiple(kept, *args, **kwargs))
+            if kept
+            else {}
+        )
+        out.update(dict.fromkeys(left, foundation.Status.UNSUPPORTED_ATTRIBUTE))
+        return out
 
     _CONSTANT_ATTRIBUTES = {
         ATTR_CTRL_SEQUENCE_OF_OPER: CTRL_SEQ_HEATING_ONLY,
@@ -538,10 +702,20 @@ class AqaraW600Thermostat(CustomCluster, Thermostat):
         for writes; the generic ZHA entity is presented as heating-only until
         a dedicated entity implementation can expose a true ``auto`` mode.
         """
+        if attrid == 0x0000:
+            self._heard = time.monotonic()
+            self._look_at_valve()
         if attrid == ATTR_CTRL_SEQUENCE_OF_OPER:
             value = CTRL_SEQ_HEATING_ONLY
-        elif attrid == ATTR_SYSTEM_MODE and value == SYS_AUTO:
-            value = SYS_HEAT
+        elif attrid == ATTR_SYSTEM_MODE:
+            # When turned off with the manufacturer attribute 0x0271, the valve
+            # keeps reporting its standard system mode as heat every 15 minutes.
+            fcc0 = self._fcc0()
+            enabled = fcc0 and fcc0._attr_cache.get(ATTR_THERMOSTAT_ENABLED)
+            if enabled is not None and int(enabled) == 0:
+                value = SYS_OFF
+            elif value == SYS_AUTO:
+                value = SYS_HEAT
         super()._update_attribute(attrid, value)
 
     async def _write_fcc0(self, attributes: dict[int, int]):
@@ -805,6 +979,25 @@ class AqaraW600FCC0(CustomCluster):
         self._external_counter = 0x12
         self.endpoint.device.zdo.add_listener(self)
         self.endpoint.device._on_remove_callbacks.append(self._close_external)
+
+    async def configure_reporting_multiple(self, config, *args, **kwargs):
+        """Configure only the on/off state, the other attributes are read."""
+        kept, left = _only(config, W600_REPORTED_FCC0)
+        alone = [a for a in left if a.id in W600_BY_ITSELF_FCC0]
+        left = [a for a in left if a not in alone]
+        if left:
+            await super().configure_reporting_multiple(
+                _cancelled(left), *args, **kwargs
+            )
+        out = (
+            dict(await super().configure_reporting_multiple(kept, *args, **kwargs))
+            if kept
+            else {}
+        )
+        out.update(
+            dict.fromkeys([*left, *alone], foundation.Status.UNSUPPORTED_ATTRIBUTE)
+        )
+        return out
 
     def _reset_external(self):
         self._external_generation += 1
@@ -1250,6 +1443,7 @@ class AqaraW600FCC0(CustomCluster):
                     self._attr_cache.get(ATTR_VALVE_POSITION_RAW)
                 )
         elif attrid == ATTR_VALVE_POSITION_RAW:
+            thermostat._valve_heard = time.monotonic()
             thermostat._sync_running_state_from_valve(value)
 
     def _sync_status_attribute(self, attrid, value):
@@ -1374,6 +1568,7 @@ _REPORTING = ReportingConfig(min_interval=5, max_interval=900, reportable_change
     .zigpy_device_class(CustomZigpyDevice)
     .replaces(AqaraW600Thermostat, endpoint_id=1)
     .replaces(AqaraW600FCC0, endpoint_id=1)
+    .replaces(W600SpareThermostat, endpoint_id=2)
     .adds(AqaraW600Status, endpoint_id=1)
     .enum(
         attribute_name="temperature_source",
